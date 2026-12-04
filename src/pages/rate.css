@@ -216,6 +216,21 @@
   box-shadow: var(--r-shadow);
 }
 .rate-hint { text-align: center; font-size: 13px; color: var(--r-muted); min-height: 18px; }
+/* Minimum-acceptable line: 1–5 sit left of it, 6–10 right */
+.rate-bar-min {
+  position: absolute;
+  top: 8px;
+  bottom: -8px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--r-accent);
+  opacity: 0.6;
+  pointer-events: none;
+}
+.rate-min-note { position: relative; height: 18px; margin-top: -2px; font-size: 12px; color: var(--r-muted); }
+.rate-min-note span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.rate-min-note b { color: var(--r-accent); font-weight: 700; }
 
 /* Bottom actions */
 .rate-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
@@ -245,20 +260,21 @@
 }
 .rate-btn svg { width: 18px; height: 18px; }
 
-/* Saved flash */
+/* Saved confirmation in the top row; the page has already moved on to the next clip */
 .rate-saved {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: color-mix(in srgb, var(--r-surface) 96%, transparent);
-  border-radius: var(--r-radius);
-  font-size: 44px;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--r-accent);
-  animation: rate-pop 0.22s ease-out;
+  font-weight: 600;
+  animation: rate-saved 1.2s ease-out forwards;
 }
-@keyframes rate-pop { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+.rate-saved svg { width: 15px; height: 15px; stroke-width: 3; }
+@keyframes rate-saved {
+  0% { opacity: 0; transform: translateY(3px); }
+  12%, 70% { opacity: 1; transform: none; }
+  100% { opacity: 0; }
+}
 
 /* Bottom sheet */
 .rate-scrim {

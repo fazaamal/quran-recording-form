@@ -16,8 +16,20 @@ export type Problem = keyof typeof PROBLEMS
 
 const REPEAT_SHARE = 0.05
 const REPEAT_MIN_GAP = 40
+// Unrated items sent ahead, so the page can move on while earlier answers are still saving.
+const LOOKAHEAD = 8
 
-export async function ensureRatingSchema() {
+// The DDL is idempotent but costs a database round trip, so run it once per function instance.
+let schemaReady: Promise<void> | null = null
+export function ensureRatingSchema() {
+  schemaReady ??= createRatingSchema().catch((e) => {
+    schemaReady = null
+    throw e
+  })
+  return schemaReady
+}
+
+async function createRatingSchema() {
   const pool = db()
   await pool.query(`
     create table if not exists rating_clips (
@@ -150,35 +162,25 @@ async function clipPayload(r: QueueRow) {
   }
 }
 
-/** Progress plus the next unrated item (and the one after it, for preloading). Repeat flags stay server-side. */
+/** Progress plus the next unrated items, in one query. Repeat flags stay server-side. */
 export async function raterState(raterId: string) {
-  const pool = db()
-  const counts = await pool.query(
+  const { rows } = await db().query(
     `select (select count(*) from rating_queue where rater_id = $1)::int as total,
-            (select count(*) from rating_ratings where rater_id = $1)::int as done`,
-    [raterId]
+            (select count(*) from rating_ratings where rater_id = $1)::int as done,
+            coalesce((
+              select json_agg(u order by u.position) from (
+                select q.position, q.clip_id, c.stimulus_text_ar, c.letter, c.harakah, c.kind, c.audio_s3_key
+                from rating_queue q
+                join rating_clips c on c.id = q.clip_id
+                left join rating_ratings r on r.rater_id = q.rater_id and r.position = q.position
+                where q.rater_id = $1 and r.id is null
+                order by q.position
+                limit $2) u
+            ), '[]') as upcoming`,
+    [raterId, LOOKAHEAD]
   )
-  const { rows } = await pool.query(
-    `select q.position, q.clip_id, c.stimulus_text_ar, c.letter, c.harakah, c.kind, c.audio_s3_key
-     from rating_queue q
-     join rating_clips c on c.id = q.clip_id
-     left join rating_ratings r on r.rater_id = q.rater_id and r.position = q.position
-     where q.rater_id = $1 and r.id is null
-     order by q.position
-     limit 2`,
-    [raterId]
-  )
-  const last = await pool.query(
-    `select position from rating_ratings where rater_id = $1 order by created_at desc limit 1`,
-    [raterId]
-  )
-  return {
-    total: counts.rows[0].total as number,
-    done: counts.rows[0].done as number,
-    canUndo: last.rowCount! > 0,
-    current: rows[0] ? await clipPayload(rows[0] as QueueRow) : null,
-    preloadUrl: rows[1] ? (await clipPayload(rows[1] as QueueRow)).audioUrl : null,
-  }
+  const { total, done, upcoming } = rows[0] as { total: number; done: number; upcoming: QueueRow[] }
+  return { total, done, canUndo: done > 0, upcoming: await Promise.all(upcoming.map(clipPayload)) }
 }
 
 export function json(body: unknown, status = 200) {

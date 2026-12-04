@@ -65,7 +65,8 @@ async function json<T>(res: Response): Promise<T> {
   const ct = res.headers.get("content-type") ?? ""
   const raw = await res.text()
   if (!res.ok) {
-    throw new Error(raw || `Request failed (${res.status})`)
+    // `status` lets callers tell a rejected request (4xx) from one worth retrying.
+    throw Object.assign(new Error(raw || `Request failed (${res.status})`), { status: res.status })
   }
   if (!ct.includes("application/json")) {
     throw new Error(
@@ -141,8 +142,8 @@ export type RateState = {
   total: number
   done: number
   canUndo: boolean
-  current: RateItem | null
-  preloadUrl: string | null
+  /** Next unrated items in queue order; the first is the current one. */
+  upcoming: RateItem[]
 }
 
 export type RateSession = RateState & {

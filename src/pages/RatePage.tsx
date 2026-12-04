@@ -38,20 +38,32 @@ const REPLAY_GAP_MS = 700;
 const MAX_AUTO_PLAYS = 12;
 const LOAD_TIMEOUT_MS = 10_000;
 const BREAK_EVERY = 100;
-const SAVED_FLASH_MS = 350;
+const SAVED_CHIP_MS = 1200;
+const RETRY_MAX_MS = 15_000;
+// Lowest score that counts as acceptable; marked on the bar at its centre line.
+const MIN_ACCEPTABLE = 6;
 
 type Phase = "loading" | "invalid" | "intro" | "rating" | "break" | "done";
+type Answer = { position: number; score?: number; problem?: string; note?: string; plays: number; ms: number };
 
 export function RatePage({ token }: { token: string }) {
   const [phase, setPhase] = useState<Phase>("loading");
   const [name, setName] = useState("");
   const [problems, setProblems] = useState<Record<string, string>>({});
   const [state, setState] = useState<RateState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState<string | null>(null);
+  // Answers not yet confirmed by the server, oldest first; pending[0] is the one being sent.
+  // The page moves on as soon as an answer is given, so the server round trip never blocks rating.
+  const [pending, setPending] = useState<Answer[]>([]);
+  const [retrying, setRetrying] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+  const [saved, setSaved] = useState<{ label: string; at: number } | null>(null);
   const [sheet, setSheet] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const sessionCount = useRef(0);
+  const lastAnswered = useRef<number | null>(null);
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const drainWaiters = useRef<(() => void)[]>([]);
 
   useEffect(() => {
     apiRateSession(token)
@@ -59,7 +71,7 @@ export function RatePage({ token }: { token: string }) {
         setName(s.rater.name);
         setProblems(s.problems);
         setState(s);
-        setPhase(s.current ? "intro" : "done");
+        setPhase(s.upcoming.length ? "intro" : "done");
       })
       .catch(() => setPhase("invalid"));
   }, [token]);
@@ -70,64 +82,127 @@ export function RatePage({ token }: { token: string }) {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Warm the browser cache for the next clip.
   useEffect(() => {
-    if (!state?.preloadUrl) return;
-    const a = new Audio();
-    a.preload = "auto";
-    a.src = state.preloadUrl;
-  }, [state?.preloadUrl]);
+    if (!saved) return;
+    const t = setTimeout(() => setSaved(null), SAVED_CHIP_MS);
+    return () => clearTimeout(t);
+  }, [saved]);
 
-  const player = usePlayer(phase === "rating" && !busy ? state?.current ?? null : null);
+  const pendingPositions = new Set(pending.map((a) => a.position));
+  const queue = state ? state.upcoming.filter((i) => !pendingPositions.has(i.position)) : [];
+  const current = queue[0] ?? null;
+  const done = (state?.done ?? 0) + pending.length;
+  const canUndo = pending.length > 0 || !!state?.canUndo;
+
+  // Send answers one at a time, in order. Saves are upserts, so a retry can't create a duplicate.
+  const head = pending[0];
+  useEffect(() => {
+    if (!head) return;
+    let cancelled = false;
+    let attempt = 0;
+    let timer: number | undefined;
+    const send = () => {
+      apiRateSubmit({ t: token, ...head })
+        .then((next) => {
+          if (cancelled) return;
+          setRetrying(false);
+          setState(next);
+          setPending((p) => p.slice(1));
+        })
+        .catch((e: { status?: number }) => {
+          if (cancelled) return;
+          if (e.status && e.status >= 400 && e.status < 500) {
+            // Rejected, not lost in transit: drop it so the clip comes back to be answered again.
+            setRetrying(false);
+            setPending((p) => p.slice(1));
+            if (lastAnswered.current === head.position) lastAnswered.current = null;
+            setToast("One answer wasn't saved. That clip will come up again.");
+            return;
+          }
+          setRetrying(true);
+          timer = window.setTimeout(send, Math.min(1000 * 2 ** attempt++, RETRY_MAX_MS));
+        });
+    };
+    send();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [head, token]);
+
+  useEffect(() => {
+    if (!pending.length) drainWaiters.current.splice(0).forEach((resolve) => resolve());
+  }, [pending.length]);
+
+  const hasPending = pending.length > 0;
+  useEffect(() => {
+    if (!hasPending) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasPending]);
+
+  // Finished once the server confirms every answer and has nothing left to send.
+  useEffect(() => {
+    if (phase === "rating" && state && !state.upcoming.length && !hasPending) setPhase("done");
+  }, [phase, state, hasPending]);
+
+  // Warm the browser cache for the next two clips.
+  const preload = queue.slice(1, 3).map((i) => i.audioUrl).join(" ");
+  useEffect(() => {
+    for (const url of preload.split(" ").filter(Boolean)) {
+      const a = new Audio();
+      a.preload = "auto";
+      a.src = url;
+    }
+  }, [preload]);
+
+  const player = usePlayer(phase === "rating" && !undoing ? current : null);
 
   const submit = useCallback(
-    async (answer: { score?: number; problem?: string; note?: string }) => {
-      if (!state?.current || busy) return;
-      setBusy(true);
+    (answer: { score?: number; problem?: string; note?: string }) => {
+      // The ref guards against a double tap answering the same clip twice before the page re-renders.
+      if (!current || undoing || lastAnswered.current === current.position) return;
+      lastAnswered.current = current.position;
       setSheet(false);
-      setSaved(answer.score ? String(answer.score) : "Flagged");
       player.stop();
-      try {
-        // Hold the "saved" flash long enough to register, even on a fast connection.
-        const [next] = await Promise.all([
-          apiRateSubmit({
-            t: token,
-            position: state.current.position,
-            ...answer,
-            plays: player.plays,
-            ms: player.elapsedMs(),
-          }),
-          new Promise((r) => setTimeout(r, SAVED_FLASH_MS)),
-        ]);
-        sessionCount.current += 1;
-        setState(next);
-        if (!next.current) setPhase("done");
-        else if (sessionCount.current % BREAK_EVERY === 0) setPhase("break");
-      } catch {
-        setToast("Couldn't save. Check your connection and try again.");
-      } finally {
-        setSaved(null);
-        setBusy(false);
-      }
+      setPending((p) => [
+        ...p,
+        { position: current.position, ...answer, plays: player.plays, ms: player.elapsedMs() },
+      ]);
+      setSaved({ label: answer.score ? `Saved ${answer.score}` : "Flagged", at: Date.now() });
+      sessionCount.current += 1;
+      if (sessionCount.current % BREAK_EVERY === 0) setPhase("break");
     },
-    [busy, player, state, token]
+    [current, player, undoing]
   );
 
   const undo = useCallback(async () => {
-    if (!state?.canUndo || busy) return;
-    setBusy(true);
-    try {
-      const prev = await apiRateUndo(token);
+    if (undoing || !canUndo) return;
+    const wentBack = () => {
       sessionCount.current = Math.max(0, sessionCount.current - 1);
-      setState(prev);
+      lastAnswered.current = null;
+      setSaved(null);
       setPhase("rating");
       setToast("Went back one clip");
+    };
+    // An answer still queued behind the one being sent can be taken back without the server.
+    if (pendingRef.current.length > 1) {
+      setPending((p) => p.slice(0, -1));
+      wentBack();
+      return;
+    }
+    setUndoing(true);
+    try {
+      if (pendingRef.current.length) await new Promise<void>((r) => drainWaiters.current.push(r));
+      setState(await apiRateUndo(token));
+      wentBack();
     } catch {
       setToast("Couldn't undo. Try again.");
     } finally {
-      setBusy(false);
+      setUndoing(false);
     }
-  }, [busy, state, token]);
+  }, [canUndo, token, undoing]);
 
   // Keyboard: 1–9 and 0 (=10) rate, space replays, U undoes, P opens audio problems.
   useEffect(() => {
@@ -136,7 +211,7 @@ export function RatePage({ token }: { token: string }) {
       if (sheet || e.metaKey || e.ctrlKey || e.altKey) return;
       if (/^[0-9]$/.test(e.key) && player.heard) {
         e.preventDefault();
-        void submit({ score: e.key === "0" ? 10 : Number(e.key) });
+        submit({ score: e.key === "0" ? 10 : Number(e.key) });
       } else if (e.key === " ") {
         e.preventDefault();
         player.replay();
@@ -152,7 +227,7 @@ export function RatePage({ token }: { token: string }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [phase, player, sheet, submit, undo]);
 
-  const pct = state && state.total ? (state.done / state.total) * 100 : 0;
+  const pct = state && state.total ? (done / state.total) * 100 : 0;
 
   return (
     <div className="rate">
@@ -200,44 +275,52 @@ export function RatePage({ token }: { token: string }) {
           title="All done. Thank you!"
           text={`You rated every clip${state ? ` (${state.total.toLocaleString()} in total)` : ""}. You can close this page.`}
         >
-          {state?.canUndo && (
-            <button className="rate-btn" onClick={() => void undo()} disabled={busy}>
+          {canUndo && (
+            <button className="rate-btn" onClick={() => void undo()} disabled={undoing}>
               <Undo2 /> Change my last answer
             </button>
           )}
         </Screen>
       )}
 
-      {phase === "rating" && state?.current && (
+      {phase === "rating" && state && !current && (
+        <Screen icon={<LoaderCircle className="animate-spin" />} title="Saving your answers…" />
+      )}
+
+      {phase === "rating" && state && current && (
         <>
           <div className="rate-top">
             <span>
-              <strong>{(state.done + 1).toLocaleString()}</strong> of {state.total.toLocaleString()}
+              <strong>{(done + 1).toLocaleString()}</strong> of {state.total.toLocaleString()}
             </span>
-            <span>{Math.round(pct)}% done</span>
+            {saved ? (
+              <span key={saved.at} className="rate-saved">
+                <Check /> {saved.label}
+              </span>
+            ) : (
+              <span>{Math.round(pct)}% done</span>
+            )}
           </div>
 
           <main className="rate-main">
             <PromptCard
-              key={state.current.position}
-              item={state.current}
+              key={current.position}
+              item={current}
               player={player}
-              saved={saved}
-              onMarkUnplayable={() => void submit({ problem: "unplayable" })}
+              onMarkUnplayable={() => submit({ problem: "unplayable" })}
             />
 
             <ScoreBar
-              locked={!player.heard || busy}
-              saving={busy}
+              locked={!player.heard || undoing}
               lockedHint={player.failed ? "This clip can't be scored. Skip it with the buttons above." : undefined}
-              onCommit={(score) => void submit({ score })}
+              onCommit={(score) => submit({ score })}
             />
 
             <div className="rate-actions">
-              <button className="rate-btn" onClick={() => void undo()} disabled={!state.canUndo || busy}>
+              <button className="rate-btn" onClick={() => void undo()} disabled={!canUndo || undoing}>
                 <Undo2 /> Undo
               </button>
-              <button className="rate-btn is-warn" onClick={() => setSheet(true)} disabled={busy}>
+              <button className="rate-btn is-warn" onClick={() => setSheet(true)} disabled={undoing}>
                 <TriangleAlert /> Audio problem
               </button>
             </div>
@@ -254,12 +337,18 @@ export function RatePage({ token }: { token: string }) {
         <ProblemSheet
           problems={problems}
           suggested={player.failed ? "unplayable" : null}
-          onPick={(problem, note) => void submit({ problem, note })}
+          onPick={(problem, note) => submit({ problem, note })}
           onClose={() => setSheet(false)}
         />
       )}
 
-      {toast && <div className="rate-toast" role="status">{toast}</div>}
+      {retrying ? (
+        <div className="rate-toast" role="status">
+          Not saved yet. Reconnecting…
+        </div>
+      ) : (
+        toast && <div className="rate-toast" role="status">{toast}</div>
+      )}
     </div>
   );
 }
@@ -278,7 +367,8 @@ function usePlayer(item: RateItem | null) {
   const [plays, setPlays] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [heard, setHeard] = useState(false);
+  // Keyed by position, so a stale "heard" from the previous clip can't unlock the next one.
+  const [heardFor, setHeardFor] = useState<number | null>(null);
   const [failed, setFailed] = useState(false);
 
   if (!audioRef.current && typeof Audio !== "undefined") audioRef.current = new Audio();
@@ -306,7 +396,7 @@ function usePlayer(item: RateItem | null) {
     setPlays(0);
     setPlaying(false);
     setProgress(0);
-    setHeard(false);
+    setHeardFor(null);
     setFailed(false);
     startedAt.current = null;
     if (!item) return;
@@ -330,7 +420,7 @@ function usePlayer(item: RateItem | null) {
       setProgress(1);
       playsRef.current += 1;
       setPlays(playsRef.current);
-      setHeard(true);
+      setHeardFor(item.position);
       if (playsRef.current < MAX_AUTO_PLAYS) gapTimer.current = window.setTimeout(start, REPLAY_GAP_MS);
     };
 
@@ -359,7 +449,7 @@ function usePlayer(item: RateItem | null) {
     plays,
     playing,
     progress,
-    heard,
+    heard: item !== null && heardFor === item.position,
     failed,
     replay: () => {
       clearTimers();
@@ -388,12 +478,10 @@ function usePlayer(item: RateItem | null) {
 function PromptCard({
   item,
   player,
-  saved,
   onMarkUnplayable,
 }: {
   item: RateItem;
   player: Player;
-  saved: string | null;
   onMarkUnplayable: () => void;
 }) {
   const r = 14;
@@ -456,14 +544,6 @@ function PromptCard({
           </span>
         </button>
       )}
-
-      {saved && (
-        <div className="rate-saved">
-          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Check size={36} strokeWidth={3} /> {saved}
-          </span>
-        </div>
-      )}
     </div>
   );
 }
@@ -473,12 +553,10 @@ function PromptCard({
 /** Drag (or tap) along the bar; releasing commits the score. Starts empty, no default. */
 function ScoreBar({
   locked,
-  saving,
   lockedHint,
   onCommit,
 }: {
   locked: boolean;
-  saving: boolean;
   lockedHint?: string;
   onCommit: (score: number) => void;
 }) {
@@ -502,7 +580,7 @@ function ScoreBar({
         ref={ref}
         className={`rate-bar ${locked ? "is-locked" : ""}`}
         role="slider"
-        aria-label="Score from 1 to 10"
+        aria-label={`Score from 1 to 10; ${MIN_ACCEPTABLE} is the minimum acceptable`}
         aria-valuemin={1}
         aria-valuemax={10}
         aria-valuenow={value ?? undefined}
@@ -536,20 +614,24 @@ function ScoreBar({
             {i + 1}
           </div>
         ))}
+        <div className="rate-bar-min" style={{ left: `${(MIN_ACCEPTABLE - 1) * 10}%` }} aria-hidden />
         {value !== null && (
           <div className="rate-bubble" style={{ left: `${value * 10 - 5}%` }}>
             {value}
           </div>
         )}
       </div>
+      <div className="rate-min-note" aria-hidden>
+        <span style={{ left: `${(MIN_ACCEPTABLE - 1) * 10}%` }}>
+          <b>{MIN_ACCEPTABLE}</b> = minimum acceptable
+        </span>
+      </div>
       <div className="rate-hint">
-        {saving
-          ? "Saving…"
-          : locked
-            ? (lockedHint ?? "Listen to the clip once, then slide to score")
-            : dragging
-              ? "Release to save"
-              : "Slide or tap to score"}
+        {locked
+          ? (lockedHint ?? "Listen to the clip once, then slide to score")
+          : dragging
+            ? "Release to save"
+            : "Slide or tap to score"}
       </div>
     </div>
   );
@@ -685,8 +767,8 @@ function Intro({
           <li>
             <Hand />
             <span>
-              Slide along the bar and let go to save a score from 1 (clearly incorrect) to 10 (fully correct).
-              Undo takes you back one clip.
+              Slide along the bar and let go to save a score from 1 (clearly incorrect) to 10 (fully correct).{" "}
+              {MIN_ACCEPTABLE} is the minimum acceptable. Undo takes you back one clip.
             </span>
           </li>
           <li>
