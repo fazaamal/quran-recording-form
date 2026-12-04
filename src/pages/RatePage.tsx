@@ -759,7 +759,7 @@ function Intro({
         </p>
         <ul className="rate-steps">
           <li>
-            <Headphones /> <span>Use headphones in a quiet place.</span>
+            <Headphones /> <span>Find a quiet place, and use headphones if possible.</span>
           </li>
           <li>
             <Repeat /> <span>Each clip plays on repeat. The letter or word being read is shown above it.</span>
