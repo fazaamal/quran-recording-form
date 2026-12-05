@@ -17,7 +17,7 @@ export type Problem = keyof typeof PROBLEMS
 const REPEAT_SHARE = 0.05
 const REPEAT_MIN_GAP = 40
 // Unrated items sent ahead, so the page can move on while earlier answers are still saving.
-const LOOKAHEAD = 8
+const LOOKAHEAD = 12
 
 // The DDL is idempotent but costs a database round trip, so run it once per function instance.
 let schemaReady: Promise<void> | null = null

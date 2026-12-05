@@ -36,12 +36,90 @@ const PROBLEM_ICON: Record<string, typeof FileX> = {
 };
 const REPLAY_GAP_MS = 700;
 const MAX_AUTO_PLAYS = 12;
-const LOAD_TIMEOUT_MS = 10_000;
+// Covers waiting for a download too, so allow for a slow connection before offering Retry.
+const LOAD_TIMEOUT_MS = 20_000;
 const BREAK_EVERY = 100;
 const SAVED_CHIP_MS = 1200;
 const RETRY_MAX_MS = 15_000;
 // Lowest score that counts as acceptable; marked on the bar at its centre line.
 const MIN_ACCEPTABLE = 6;
+// Clips kept downloaded beyond the current one (each is ~10–20 KB).
+const PREFETCH_AHEAD = 5;
+const PREFETCH_PARALLEL = 2;
+const FETCH_TIMEOUT_MS = 30_000;
+
+/**
+ * Downloads clips into memory ahead of time so the next ones play instantly on a slow connection.
+ * Keyed by queue position, not URL: the server re-signs audio links on every save, so a URL-keyed
+ * (browser) cache would miss. If a download fails, the clip falls back to streaming its signed URL.
+ */
+class ClipCache {
+  private entries = new Map<number, { promise: Promise<string>; blobUrl?: string; ctrl: AbortController }>();
+  private waiting: (() => void)[] = [];
+  private running = 0;
+
+  /** Resolves to a playable src: a local blob URL, or the signed URL if the download failed. */
+  get(item: RateItem): Promise<string> {
+    const existing = this.entries.get(item.position);
+    if (existing) return existing.promise;
+    const ctrl = new AbortController();
+    const entry = { ctrl, promise: Promise.resolve(""), blobUrl: undefined as string | undefined };
+    entry.promise = this.slot(async () => {
+      const timer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+      try {
+        const res = await fetch(item.audioUrl, { signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (blob.size < 200) throw new Error("empty clip");
+        entry.blobUrl = URL.createObjectURL(blob);
+        return entry.blobUrl;
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }, ctrl.signal).catch(() => {
+      // Forget the failure so a later prefetch or a Retry can try again.
+      if (this.entries.get(item.position) === entry) this.entries.delete(item.position);
+      return item.audioUrl;
+    });
+    this.entries.set(item.position, entry);
+    return entry.promise;
+  }
+
+  /** The local copy if it has finished downloading. */
+  ready(position: number): string | undefined {
+    return this.entries.get(position)?.blobUrl;
+  }
+
+  /** Discard one clip so the next request downloads it again. */
+  forget(position: number) {
+    const e = this.entries.get(position);
+    if (!e) return;
+    e.ctrl.abort();
+    if (e.blobUrl) URL.revokeObjectURL(e.blobUrl);
+    this.entries.delete(position);
+  }
+
+  /** Drop (and stop downloading) everything outside `keep`. */
+  keepOnly(keep: Set<number>) {
+    for (const position of [...this.entries.keys()]) {
+      if (!keep.has(position)) this.forget(position);
+    }
+  }
+
+  // At most PREFETCH_PARALLEL downloads at once, first come first served, so the clip needed
+  // soonest (always requested first) isn't sharing a slow connection with five others.
+  private async slot<T>(job: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    if (this.running >= PREFETCH_PARALLEL) await new Promise<void>((r) => this.waiting.push(r));
+    this.running += 1;
+    try {
+      if (signal.aborted) throw new Error("aborted");
+      return await job();
+    } finally {
+      this.running -= 1;
+      this.waiting.shift()?.();
+    }
+  }
+}
 
 type Phase = "loading" | "invalid" | "intro" | "rating" | "break" | "done";
 type Answer = { position: number; score?: number; problem?: string; note?: string; plays: number; ms: number };
@@ -147,17 +225,25 @@ export function RatePage({ token }: { token: string }) {
     if (phase === "rating" && state && !state.upcoming.length && !hasPending) setPhase("done");
   }, [phase, state, hasPending]);
 
-  // Warm the browser cache for the next two clips.
-  const preload = queue.slice(1, 3).map((i) => i.audioUrl).join(" ");
+  // Keep the current clip and the next few downloaded, starting while the intro is still showing.
+  const cacheRef = useRef<ClipCache | null>(null);
+  cacheRef.current ??= new ClipCache();
+  const cache = cacheRef.current;
+  const ahead = queue.slice(0, 1 + PREFETCH_AHEAD);
+  const aheadKey = ahead.map((i) => i.position).join(",");
   useEffect(() => {
-    for (const url of preload.split(" ").filter(Boolean)) {
-      const a = new Audio();
-      a.preload = "auto";
-      a.src = url;
-    }
-  }, [preload]);
+    // Answers still being sent stay cached so an Undo replays instantly.
+    cache.keepOnly(new Set([...ahead.map((i) => i.position), ...pendingRef.current.map((a) => a.position)]));
+    for (const item of ahead) void cache.get(item);
+  }, [aheadKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => cache.keepOnly(new Set()), [cache]);
 
-  const player = usePlayer(phase === "rating" && !undoing ? current : null);
+  const player = usePlayer(phase === "rating" && !undoing ? current : null, cache);
+  // Start/Continue taps call this so iOS treats the first play as user-initiated.
+  const beginRating = () => {
+    if (current) player.prime(current);
+    setPhase("rating");
+  };
 
   const submit = useCallback(
     (answer: { score?: number; problem?: string; note?: string }) => {
@@ -253,7 +339,7 @@ export function RatePage({ token }: { token: string }) {
           resuming={state.done > 0}
           done={state.done}
           total={state.total}
-          onStart={() => setPhase("rating")}
+          onStart={beginRating}
         />
       )}
 
@@ -263,7 +349,7 @@ export function RatePage({ token }: { token: string }) {
           title="Time for a short break"
           text={`You've rated ${sessionCount.current} clips in a row. Rest your ears for a few minutes; your place is saved, so you can also close this page and come back later.`}
         >
-          <button className="rate-btn is-primary" onClick={() => setPhase("rating")}>
+          <button className="rate-btn is-primary" onClick={beginRating}>
             Continue rating
           </button>
         </Screen>
@@ -357,8 +443,12 @@ export function RatePage({ token }: { token: string }) {
 
 type Player = ReturnType<typeof usePlayer>;
 
-/** Plays the current clip on a loop with a short gap. `heard` turns true after one full play. */
-function usePlayer(item: RateItem | null) {
+/**
+ * Plays the current clip on a loop with a short gap. `heard` turns true after one full play.
+ * Audio comes from the clip cache, so a clip downloaded ahead starts instantly, and the server
+ * re-signing its URL mid-clip no longer restarts it (the effect is keyed by position only).
+ */
+function usePlayer(item: RateItem | null, cache: ClipCache) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const gapTimer = useRef<number | undefined>(undefined);
   const loadTimer = useRef<number | undefined>(undefined);
@@ -370,6 +460,10 @@ function usePlayer(item: RateItem | null) {
   // Keyed by position, so a stale "heard" from the previous clip can't unlock the next one.
   const [heardFor, setHeardFor] = useState<number | null>(null);
   const [failed, setFailed] = useState(false);
+  // Bumped by Retry to reload the same clip from scratch.
+  const [attempt, setAttempt] = useState(0);
+  const itemRef = useRef(item);
+  itemRef.current = item;
 
   if (!audioRef.current && typeof Audio !== "undefined") audioRef.current = new Audio();
 
@@ -380,7 +474,7 @@ function usePlayer(item: RateItem | null) {
 
   const start = useCallback(() => {
     const a = audioRef.current;
-    if (!a) return;
+    if (!a || !a.src) return;
     a.currentTime = 0;
     a.play().catch((e: DOMException) => {
       if (e.name !== "AbortError" && e.name !== "NotAllowedError") setFailed(true);
@@ -399,7 +493,9 @@ function usePlayer(item: RateItem | null) {
     setHeardFor(null);
     setFailed(false);
     startedAt.current = null;
-    if (!item) return;
+    const clip = itemRef.current;
+    if (!clip) return;
+    let cancelled = false;
 
     const fail = () => {
       clearTimers();
@@ -420,7 +516,7 @@ function usePlayer(item: RateItem | null) {
       setProgress(1);
       playsRef.current += 1;
       setPlays(playsRef.current);
-      setHeardFor(item.position);
+      setHeardFor(clip.position);
       if (playsRef.current < MAX_AUTO_PLAYS) gapTimer.current = window.setTimeout(start, REPLAY_GAP_MS);
     };
 
@@ -429,12 +525,22 @@ function usePlayer(item: RateItem | null) {
     a.addEventListener("loadedmetadata", onMeta);
     a.addEventListener("ended", onEnded);
     a.addEventListener("error", fail);
-    a.src = item.audioUrl;
-    a.load();
     loadTimer.current = window.setTimeout(fail, LOAD_TIMEOUT_MS);
-    start();
+    const play = (src: string) => {
+      if (cancelled) return;
+      if (a.src !== src) {
+        a.src = src;
+        a.load();
+      }
+      start();
+    };
+    // Already downloaded: play synchronously (keeps iOS happy). Otherwise wait for the download.
+    const ready = cache.ready(clip.position);
+    if (ready) play(ready);
+    else void cache.get(clip).then(play);
 
     return () => {
+      cancelled = true;
       clearTimers();
       a.pause();
       a.removeEventListener("playing", onPlaying);
@@ -443,7 +549,7 @@ function usePlayer(item: RateItem | null) {
       a.removeEventListener("ended", onEnded);
       a.removeEventListener("error", fail);
     };
-  }, [item?.position, item?.audioUrl, start]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.position, attempt, cache, start]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return {
     plays,
@@ -457,13 +563,16 @@ function usePlayer(item: RateItem | null) {
       start();
     },
     retry: () => {
+      if (!item) return;
+      cache.forget(item.position);
+      setAttempt((n) => n + 1);
+    },
+    /** Called from a tap so iOS lets this element play later without another tap. */
+    prime: (next: RateItem) => {
       const a = audioRef.current;
-      if (!a || !item) return;
-      setFailed(false);
-      a.src = item.audioUrl;
-      a.load();
-      loadTimer.current = window.setTimeout(() => setFailed(true), LOAD_TIMEOUT_MS);
-      start();
+      if (!a) return;
+      a.src = cache.ready(next.position) ?? next.audioUrl;
+      a.play().catch(() => {});
     },
     stop: () => {
       clearTimers();

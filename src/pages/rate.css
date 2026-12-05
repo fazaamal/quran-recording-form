@@ -395,11 +395,17 @@
 @media (hover: hover) and (pointer: fine) {
   .rate-kbd { display: block; }
 }
+/* Top of the screen and click-through, so it never covers the problem sheet or the Undo/Audio buttons. */
 .rate-toast {
   position: fixed;
   left: 50%;
-  bottom: max(24px, env(safe-area-inset-bottom));
+  top: calc(env(safe-area-inset-top) + 10px);
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  text-align: center;
+  pointer-events: none;
+  box-shadow: var(--r-shadow);
   background: var(--r-ink);
   color: var(--r-bg);
   padding: 10px 16px;
