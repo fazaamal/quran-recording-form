@@ -331,13 +331,20 @@
 }
 
 /* Full-screen states (intro, break, done, error) */
+/* Scrolls when the content is taller than the phone; margin:auto on the panel centres it
+   when it fits without cutting off the top when it doesn't. */
 .rate-screen {
   flex: 1;
-  display: grid;
-  place-items: center;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
   padding: 24px 20px max(24px, env(safe-area-inset-bottom));
 }
 .rate-panel {
+  margin: auto;
   max-width: 440px;
   width: 100%;
   display: grid;
